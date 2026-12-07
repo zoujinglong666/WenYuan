@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from dataclasses import dataclass, field
 
 from app.config import settings
 from app.core.llm import get_llm_service
@@ -23,6 +24,7 @@ from app.rag.prompts import (
     HYDE_SYSTEM_PROMPT,
     REWRITE_SYSTEM_PROMPT,
 )
+from app.rag.routing import rule_route
 
 logger = logging.getLogger(__name__)
 
@@ -73,82 +75,140 @@ def _keyword_variant(question: str) -> str:
     return " ".join(parts) if parts else question
 
 
-async def rewrite_queries(question: str, history: list[dict[str, str]] | None = None) -> list[str]:
-    """生成多路检索查询。失败时降级为原始问题，绝不让改写成为单点故障。"""
-    queries: list[str] = [question]
+@dataclass
+class RoutingResult:
+    """Agentic 路由结果：是否需要检索 + 检索查询 + 由谁判定。"""
 
-    # 抽取式模式：没有生成模型可用，改走确定性的关键词扩展。
-    # 不假装在做 LLM 改写 —— 只是把实词抽出来，多跑一路关键词召回。
+    needs_retrieval: bool
+    queries: list[str] = field(default_factory=list)
+    routed_by: str = "rule"  # rule | llm | disabled
+
+
+async def route_queries(
+    question: str, history: list[dict[str, str]] | None = None
+) -> RoutingResult:
+    """Agentic 路由 + 多路查询改写。
+
+    路由判定合并进 multi-query 那一次 LLM 调用（零额外成本）；
+    规则路由先行 —— 命中闲聊特征直接直答，连 LLM 都不调。
+    失败时降级为原始问题，绝不让改写成为单点故障。
+    """
+    # 1) 规则路由先行：确定性拦下寒暄，零 LLM 成本
+    if settings.agent_routing_enabled and not rule_route(question):
+        logger.info("规则路由: 闲聊直答（%s）", question[:20])
+        return RoutingResult(needs_retrieval=False, queries=[], routed_by="rule")
+
+    if not settings.agent_routing_enabled:
+        # 路由关闭 → 旧行为：全部走检索
+        if settings.llm_provider == "extractive":
+            return RoutingResult(True, await _extractive_queries(question), "disabled")
+        if not settings.enable_query_rewrite:
+            return RoutingResult(True, [question], "disabled")
+        queries = await _llm_queries(question, history)
+        return RoutingResult(True, queries, "disabled")
+
+    # 2) 抽取式模式：没有生成模型，路由只能靠规则
     if settings.llm_provider == "extractive":
-        variant = _keyword_variant(question)
-        if variant and variant != question:
-            queries.append(variant)
-        logger.info(
-            "抽取式模式：查询扩展降级为关键词化（%d 条查询），不调用生成模型",
-            len(queries),
-        )
-        return _dedupe(queries)
+        queries = await _extractive_queries(question)
+        return RoutingResult(True, queries, "rule")
 
+    # 3) rewrite 关闭但有路由：multi 调用退化成纯路由判定（省 hyde/hist 调用）
+    if not settings.enable_query_rewrite:
+        needs, _ = await _route_and_multi(question)
+        return RoutingResult(needs, [question], "llm" if not needs else "rule")
+
+    # 4) 全开：路由判定与 HyDE / 历史改写三路并行（保持原时延 —— 串行会让
+    #    正常问答多等一次 LLM 往返）；LLM 判定闲聊时并行结果直接丢弃，
+    #    浪费只发生在「规则没拦住、LLM 才判闲聊」的歧义输入上，可接受
+    routed, hyde, hist = await asyncio.gather(
+        _route_and_multi(question), _hyde(question), _hist(question, history)
+    )
+    needs, multi = routed  # _route_and_multi 返回 (needs, queries) 元组
+    if not needs:
+        return RoutingResult(needs_retrieval=False, queries=[], routed_by="llm")
+
+    # 按对召回的重要性排序：原问题 > 历史补全 > multi-query > HyDE，
+    # 超出上限裁掉 —— 查询越多 RRF 真信号被摊薄越狠
+    queries = [question]
+    if hist.strip():
+        queries.append(hist.strip())
+    queries.extend(multi)
+    if hyde.strip():
+        queries.append(hyde.strip())
+    return RoutingResult(True, queries[:5], "llm")
+
+
+async def _route_and_multi(question: str) -> tuple[bool, list[str]]:
+    """一次 LLM 调用同时完成路由判定 + multi-query 生成。"""
     llm = get_llm_service()
+    try:
+        payload = await llm.chat_json(
+            [
+                {"role": "system", "content": REWRITE_SYSTEM_PROMPT},
+                {"role": "user", "content": f"用户输入：{question}"},
+            ],
+            schema_hint='{"needs_retrieval": true, "queries": ["查询1", "查询2"]}',
+        )
+        needs = payload.get("needs_retrieval")
+        needs = True if needs is None else bool(needs)  # 缺省保守：宁多检不漏检
+        queries = [
+            q.strip() for q in payload.get("queries", []) if isinstance(q, str) and q.strip()
+        ]
+        return needs, queries
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Multi-Query 改写失败，使用原问题: %s", exc)
+        return True, []
 
-    # Multi-Query / HyDE / 历史改写三路互相独立 —— 并行跑。
-    # 串行时三段加起来 5-10s，是回答首字节延迟的大头。
-    async def _multi() -> list[str]:
-        try:
-            payload = await llm.chat_json(
-                [
-                    {"role": "system", "content": REWRITE_SYSTEM_PROMPT},
-                    {"role": "user", "content": f"用户问题：{question}"},
-                ],
-                schema_hint='{"queries": ["查询1", "查询2"]}',
-            )
-            return [
-                q.strip() for q in payload.get("queries", []) if isinstance(q, str) and q.strip()
-            ]
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("Multi-Query 改写失败，使用原问题: %s", exc)
-            return []
 
-    async def _hyde() -> str:
-        try:
-            return await llm.chat(
-                [{"role": "system", "content": HYDE_SYSTEM_PROMPT.format(question=question)}],
-                temperature=0.3,
-                max_tokens=256,
-            )
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("HyDE 生成失败: %s", exc)
-            return ""
+async def _hyde(question: str) -> str:
+    try:
+        return await get_llm_service().chat(
+            [{"role": "system", "content": HYDE_SYSTEM_PROMPT.format(question=question)}],
+            temperature=0.3,
+            max_tokens=256,
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("HyDE 生成失败: %s", exc)
+        return ""
 
-    async def _hist() -> str:
-        if not history:
-            return ""
-        try:
-            hist_text = "\n".join(
-                f"{m.get('role', 'user')}: {m.get('content', '')}" for m in history[-6:]
-            )
-            return await llm.chat(
-                [
-                    {
-                        "role": "system",
-                        "content": HISTORY_REWRITE_PROMPT.format(
-                            history=hist_text, question=question
-                        ),
-                    }
-                ],
-                temperature=0.0,
-                max_tokens=128,
-            )
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("历史改写失败: %s", exc)
-            return ""
 
-    multi, hyde, hist = await asyncio.gather(_multi(), _hyde(), _hist())
+async def _hist(question: str, history: list[dict[str, str]] | None) -> str:
+    if not history:
+        return ""
+    try:
+        hist_text = "\n".join(
+            f"{m.get('role', 'user')}: {m.get('content', '')}" for m in history[-6:]
+        )
+        return await get_llm_service().chat(
+            [
+                {
+                    "role": "system",
+                    "content": HISTORY_REWRITE_PROMPT.format(
+                        history=hist_text, question=question
+                    ),
+                }
+            ],
+            temperature=0.0,
+            max_tokens=128,
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("历史改写失败: %s", exc)
+        return ""
 
-    # 按对召回的重要性排序：原问题 > 历史补全（追问场景的命脉）>
-    # multi-query > HyDE（噪音最大），超出上限的直接裁掉 ——
-    # 查询越多，RRF 融合里真信号被摊薄得越狠（追问 7 条查询曾把
-    # 正确块挤出 top50，rerank 全负 → 误报「未检索到」）
+
+async def _extractive_queries(question: str) -> list[str]:
+    """抽取式模式的确定性查询扩展（不调用生成模型）。"""
+    queries = [question]
+    variant = _keyword_variant(question)
+    if variant and variant != question:
+        queries.append(variant)
+    return _dedupe(queries)
+
+
+async def _llm_queries(question: str, history: list[dict[str, str]] | None) -> list[str]:
+    """路由关闭时的旧行为：三路并行改写（不判路由）。"""
+    _, multi = await _route_and_multi(question)
+    hyde, hist = await asyncio.gather(_hyde(question), _hist(question, history))
     queries = [question]
     if hist.strip():
         queries.append(hist.strip())

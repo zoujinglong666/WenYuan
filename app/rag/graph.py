@@ -1,16 +1,23 @@
-"""LangGraph 编排：完整的 RAG 检索问答链路。
+"""RAG 编排核心：Agentic 检索问答链路。
 
-    改写 → 混合召回 → RRF → Rerank → 父块去重 → 生成
+    路由 → [闲聊直答 | 改写 → 混合召回 → RRF → Rerank → 父块去重 →（反思修正环）→ 生成]
+
+编排层是手动 async 生成器（`_pipeline`），不再是 LangGraph StateGraph ——
+路由分支 + 反思回边加入后，手动编排的事件语义比图注册更清晰；
+`run()`（非流式）与 `run_stream()`（SSE）共用同一份编排，仅事件消费方式不同。
 
 各节点职责严格分离，这是"召回段"和"精度段"的边界所在：
 
+- 路由：闲聊直答（零检索成本），业务问题走检索
 - 改写 / 召回 / 融合：负责**宽召回**，允许多余
 - Rerank：负责**排精度**，把噪音砍掉
 - 父块去重：多个子块命中同一父块时只保留一次，避免上下文重复占位
+- 反思修正环：compose 后用结构信号判定证据是否充分，不足时换查询词
+  重试一轮（生成前触发 —— 流式下已吐的 delta 无法撤回，不能事后修）
 - 生成：只喂去重后的父块，答案带 [n] 引用
 
 失败降级策略：改写失败 → 用原问题；单路召回失败 → 另一路顶上；
-无任何结果 → 不调 LLM，直接返回"未检索到相关资料"（省成本 + 防幻觉）。
+两轮检索都无结果 → 不调 LLM，直接返回"未检索到相关资料"（省成本 + 防幻觉）。
 """
 
 from __future__ import annotations
@@ -18,17 +25,20 @@ from __future__ import annotations
 import logging
 import time
 from collections.abc import AsyncIterator
-from typing import Annotated, Any, TypedDict
-
-from langgraph.graph import END, START, StateGraph
+from typing import Any, TypedDict
 
 from app.config import settings
 from app.core.llm import get_llm_service
 from app.core.reranker import get_rerank_service
 from app.core.timing import elapsed_ms
 from app.indexing.hybrid import HybridRetriever, rrf_merge
-from app.rag.prompts import build_answer_messages, render_context
-from app.retrieval.rewrite import rewrite_queries
+from app.rag.prompts import (
+    REFINE_SYSTEM_PROMPT,
+    build_answer_messages,
+    build_chitchat_messages,
+    render_context,
+)
+from app.retrieval.rewrite import _keyword_variant, route_queries
 
 logger = logging.getLogger(__name__)
 
@@ -43,12 +53,25 @@ _NODE_STAGE = {
     "compose": "compose",
 }
 
+#: 拒答文案 —— 与 generate 节点的空块分支保持一致
+_REFUSAL_TEXT = (
+    "未在知识库中检索到与该问题相关的资料。"
+    "建议：换用更具体的关键词，或确认相关文档是否已同步。"
+)
+
 
 class GraphState(TypedDict, total=False):
     question: str
     history: list[dict[str, str]]
     acl_ids: list[str]
     doc_ids: list[str] | None
+
+    # Agentic 路由 / 反思
+    needs_retrieval: bool
+    routed_by: str  # rule | llm | disabled
+    rounds: int
+    refine_queries: list[str]
+    reflection: dict[str, Any]
 
     queries: list[str]
     candidates: list[dict[str, Any]]
@@ -65,11 +88,6 @@ class GraphState(TypedDict, total=False):
     merged: int
     reranked_count: int
     context_count: int
-
-
-def _merge_lists(left: list, right: list) -> list:
-    """LangGraph 的 reducer：多个并行分支的结果合并。"""
-    return left + right
 
 
 def _build_citations(blocks: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -103,6 +121,10 @@ def _build_trace(state: dict[str, Any]) -> dict[str, Any]:
         "reranked": state.get("reranked_count", 0),
         "context_blocks": state.get("context_count", 0),
         "timings": dict(state.get("timings", {})),
+        # Agentic 决策轨迹：路由去向、检索轮数、反思修正环快照
+        "routed": "direct" if not state.get("needs_retrieval", True) else "retrieval",
+        "rounds": state.get("rounds", 1),
+        "reflection": dict(state.get("reflection") or {}),
     }
 
 
@@ -111,46 +133,8 @@ class RAGGraph:
         self.retriever = retriever or HybridRetriever()
         self.reranker = get_rerank_service()
         self.llm = get_llm_service()
-        self._retrieval_graph = self._build_retrieval()
-        self._full_graph = self._build_full()
 
-    # ---------------- 图构建 ----------------
-
-    def _build_retrieval(self):
-        """检索图：改写 → 召回 → 精排 → 组装上下文，到此结束。"""
-        g = StateGraph(GraphState)
-        g.add_node("rewrite", self._node_rewrite)
-        g.add_node("retrieve", self._node_retrieve)
-        g.add_node("rerank", self._node_rerank)
-        g.add_node("compose", self._node_compose)
-
-        g.add_edge(START, "rewrite")
-        g.add_edge("rewrite", "retrieve")
-        g.add_edge("retrieve", "rerank")
-        g.add_edge("rerank", "compose")
-        g.add_edge("compose", END)
-        return g.compile()
-
-    def _build_full(self):
-        """完整图：在检索链路之后追加生成节点。
-
-        两个图共用同一批节点函数 —— 检索逻辑只有一份，不会出现
-        「流式和非流式召回结果不一致」这种极难排查的问题。
-        """
-        g = StateGraph(GraphState)
-        g.add_node("rewrite", self._node_rewrite)
-        g.add_node("retrieve", self._node_retrieve)
-        g.add_node("rerank", self._node_rerank)
-        g.add_node("compose", self._node_compose)
-        g.add_node("generate", self._node_generate)
-
-        g.add_edge(START, "rewrite")
-        g.add_edge("rewrite", "retrieve")
-        g.add_edge("retrieve", "rerank")
-        g.add_edge("rerank", "compose")
-        g.add_edge("compose", "generate")
-        g.add_edge("generate", END)
-        return g.compile()
+    # ---------------- 编排 ----------------
 
     async def run(
         self,
@@ -160,16 +144,30 @@ class RAGGraph:
         history: list[dict[str, str]] | None = None,
         doc_ids: list[str] | None = None,
     ) -> dict[str, Any]:
-        initial: GraphState = {
+        """非流式：消费同一份 `_pipeline` 事件流，还原成完整结果。"""
+        initial: dict[str, Any] = {
             "question": question,
             "history": history or [],
             "acl_ids": acl_ids,
             "doc_ids": doc_ids,
             "timings": {},
         }
-        result = await self._full_graph.ainvoke(initial)
-        result["retrieval"] = _build_trace(result)
-        return result
+        answer_parts: list[str] = []
+        citations: list[dict[str, Any]] = []
+        trace: dict[str, Any] = {}
+        async for event in self._pipeline(initial):
+            if event["type"] == "delta":
+                answer_parts.append(event["text"])
+            elif event["type"] == "citations":
+                citations = event["citations"]
+            elif event["type"] == "done":
+                trace = event["trace"]
+        return {
+            "answer": "".join(answer_parts),
+            "citations": citations,
+            "retrieval": trace,
+            "timings": dict(trace.get("timings", {})),
+        }
 
     async def run_stream(
         self,
@@ -181,82 +179,174 @@ class RAGGraph:
     ) -> AsyncIterator[dict[str, Any]]:
         """流式执行，产出事件字典。
 
-        事件类型：
+        事件类型（与旧协议完全兼容，前端零改动）：
           ``{"type": "trace",     "stage": ..., "trace": {...}}``  每个节点跑完就报一次
           ``{"type": "delta",     "text": "..."}``                 答案增量
           ``{"type": "citations", "citations": [...]}``            引用来源
           ``{"type": "done",      "trace": {...}}``                完成与最终耗时
 
-        检索链路用 ``stream_mode="updates"`` 逐节点推进，
-        这样界面上的轨道能一站一站点亮，而不是等整段检索跑完才一起亮。
+        trace 里新增 routed / rounds / reflection 三个 Agentic 字段（带默认值）。
         """
-        initial: GraphState = {
+        initial: dict[str, Any] = {
             "question": question,
             "history": history or [],
             "acl_ids": acl_ids,
             "doc_ids": doc_ids,
             "timings": {},
         }
+        async for event in self._pipeline(initial):
+            yield event
 
+    async def _pipeline(
+        self, initial: dict[str, Any]
+    ) -> AsyncIterator[dict[str, Any]]:
+        """编排核心。路由 → 闲聊直答 / 检索循环（含反思修正环）→ 生成。"""
+        state: dict[str, Any] = dict(initial)
+        question = state["question"]
+
+        # ---- 路由（合并进 rewrite 的那次 LLM 调用，零额外成本）----
         t0 = time.perf_counter()
-        merged: dict[str, Any] = {}
-        async for update in self._retrieval_graph.astream(
-            initial, stream_mode="updates"
-        ):
-            for node, delta in update.items():
-                merged.update(delta)
-                stage = _NODE_STAGE.get(node)
-                if stage is None:
-                    continue
-                yield {
-                    "type": "trace",
-                    "stage": stage,
-                    "trace": _build_trace(merged),
-                }
+        routing = await route_queries(question, state.get("history"))
+        timings = state.setdefault("timings", {})
+        timings["rewrite"] = elapsed_ms(t0)
+        state["needs_retrieval"] = routing.needs_retrieval
+        state["queries"] = routing.queries or [question]
+        state["routed_by"] = routing.routed_by
+        state["rounds"] = 1
+        state["reflection"] = {}
+        yield {"type": "trace", "stage": "rewrite", "trace": _build_trace(state)}
 
-        timings = dict(merged.get("timings", {}))
-        timings["retrieve_total"] = elapsed_ms(t0)
-        trace = _build_trace({**merged, "timings": timings})
-
-        blocks = merged.get("context_blocks") or []
-        if not blocks:
-            # 无检索结果 → 不调 LLM。既省成本，也避免模型凭题面瞎编
-            yield {
-                "type": "delta",
-                "text": "未在知识库中检索到与该问题相关的资料。"
-                "建议：换用更具体的关键词，或确认相关文档是否已同步。",
-            }
+        if not routing.needs_retrieval:
+            # ---- 闲聊直答：跳过检索，零引用 ----
+            history = (state.get("history") or [])[-settings.llm_history_turns * 2 :]
+            messages = build_chitchat_messages(question, history)
+            answer_parts: list[str] = []
+            t_gen = time.perf_counter()
+            async for delta in self.llm.chat_stream(messages):
+                answer_parts.append(delta)
+                yield {"type": "delta", "text": delta}
+            timings["generate"] = elapsed_ms(t_gen)
+            state["answer"] = "".join(answer_parts)
+            state["citations"] = []
             yield {"type": "citations", "citations": []}
-            yield {"type": "done", "trace": trace}
+            yield {"type": "done", "trace": _build_trace(state)}
             return
 
-        # question 取 initial 而不是 merged：stream_mode="updates" 只累积
-        # 各节点的**返回值**，不含初始 state —— 没有节点会返回 question，
-        # 从 merged 取必然 KeyError（前端表现为流式中断在 error 事件上）
-        history = (initial.get("history") or [])[-settings.llm_history_turns * 2 :]
-        messages = build_answer_messages(initial["question"], merged["context_text"], history)
+        # ---- 检索循环（含反思修正环）----
+        max_rounds = (
+            settings.agent_max_retrieval_rounds
+            if settings.agent_reflection_enabled
+            else 1
+        )
+        for round_idx in range(max_rounds):
+            if round_idx > 0:
+                # 修正轮：原问题保底（retrieve 节点对首条查询加权）+ 修正查询
+                state["queries"] = [question] + list(state.get("refine_queries") or [])
+            update = await self._node_retrieve(state)
+            state.update(update)
+            yield {"type": "trace", "stage": "retrieve", "trace": _build_trace(state)}
+
+            update = await self._node_rerank(state)
+            state.update(update)
+            yield {"type": "trace", "stage": "rerank", "trace": _build_trace(state)}
+
+            update = await self._node_compose(state)
+            state.update(update)
+            yield {"type": "trace", "stage": "compose", "trace": _build_trace(state)}
+
+            # ---- 证据信号评估（结构启发式，零 LLM 成本）----
+            blocks = state.get("context_blocks") or []
+            best_score = max(
+                (b.get("rerank_score") or 0.0 for b in blocks), default=0.0
+            )
+            if blocks and best_score >= settings.agent_reflect_score_floor:
+                break  # 证据充分
+            if round_idx + 1 >= max_rounds:
+                break  # 轮次用尽：有块就弱证据硬答（grounding 兜底），无块走拒答
+
+            refine = await self._refine_queries(state, blocks, best_score)
+            if not refine:
+                break  # 修正查询生成失败 → 用现有结果（拒答或弱证据硬答）
+            state["refine_queries"] = refine
+            state["rounds"] = round_idx + 2
+            state["reflection"] = {
+                "triggered": True,
+                "reason": "empty_context" if not blocks else "low_score",
+                "best_score": round(best_score, 3),
+                "refine_queries": refine,
+            }
+            logger.info(
+                "反思修正环触发: best=%.3f blocks=%d → 修正查询 %s",
+                best_score,
+                len(blocks),
+                refine,
+            )
+
+        blocks = state.get("context_blocks") or []
+        if not blocks:
+            # 两轮检索都无结果 → 不调 LLM。既省成本，也避免模型凭题面瞎编
+            yield {"type": "delta", "text": _REFUSAL_TEXT}
+            yield {"type": "citations", "citations": []}
+            yield {"type": "done", "trace": _build_trace(state)}
+            return
+
+        # ---- 生成 ----
+        history = (state.get("history") or [])[-settings.llm_history_turns * 2 :]
+        messages = build_answer_messages(question, state["context_text"], history)
+        answer_parts = []
         t_gen = time.perf_counter()
         async for delta in self.llm.chat_stream(messages, blocks=blocks):
+            answer_parts.append(delta)
             yield {"type": "delta", "text": delta}
         timings["generate"] = elapsed_ms(t_gen)
-        trace["timings"] = timings
+        state["answer"] = "".join(answer_parts)
+        state["citations"] = _build_citations(blocks)
 
-        yield {"type": "citations", "citations": _build_citations(blocks)}
-        yield {"type": "done", "trace": trace}
+        yield {"type": "citations", "citations": state["citations"]}
+        yield {"type": "done", "trace": _build_trace(state)}
+
+    async def _refine_queries(
+        self, state: dict[str, Any], blocks: list[dict[str, Any]], best_score: float
+    ) -> list[str]:
+        """反思修正环：生成 1-3 条与首轮差异明显的修正查询。
+
+        extractive 模式没有生成模型 → 退化为确定性关键词变体（零付费）。
+        """
+        question = state["question"]
+        if settings.llm_provider == "extractive":
+            variant = _keyword_variant(question)
+            return [variant] if variant and variant != question else []
+
+        reason = (
+            "第一轮检索没有命中任何相关资料"
+            if not blocks
+            else f"最高相关分仅 {best_score:.2f}，证据偏弱"
+        )
+        used = list(state.get("queries") or [])
+        user = (
+            f"原问题：{question}\n"
+            f"已用查询：{'、'.join(used) or '（仅原问题）'}\n"
+            f"失败信号：{reason}"
+        )
+        try:
+            payload = await self.llm.chat_json(
+                [
+                    {"role": "system", "content": REFINE_SYSTEM_PROMPT},
+                    {"role": "user", "content": user},
+                ],
+                schema_hint='{"queries": ["修正查询1", "修正查询2"]}',
+            )
+            refine = [
+                q.strip() for q in payload.get("queries", []) if isinstance(q, str) and q.strip()
+            ]
+            return refine[:3]
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("修正查询生成失败: %s", exc)
+            return []
 
     # ---------------- 节点 ----------------
 
-    async def _node_rewrite(self, state: GraphState) -> dict[str, Any]:
-        t0 = time.perf_counter()
-        if settings.enable_query_rewrite:
-            queries = await rewrite_queries(state["question"], state.get("history"))
-        else:
-            queries = [state["question"]]
-        timings = dict(state.get("timings", {}))
-        timings["rewrite"] = elapsed_ms(t0)
-        return {"queries": queries, "timings": timings}
-
-    async def _node_retrieve(self, state: GraphState) -> dict[str, Any]:
+    async def _node_retrieve(self, state: dict[str, Any]) -> dict[str, Any]:
         import asyncio
 
         t0 = time.perf_counter()
@@ -427,28 +517,6 @@ class RAGGraph:
             "context_text": context_text,
             "context_count": len(blocks),
         }
-
-    async def _node_generate(self, state: GraphState) -> dict[str, Any]:
-        t0 = time.perf_counter()
-        blocks = state.get("context_blocks") or []
-
-        # 无检索结果 → 不调 LLM。既省成本，也避免模型凭题面瞎编
-        if not blocks:
-            answer = (
-                "未在知识库中检索到与该问题相关的资料。"
-                "建议：换用更具体的关键词，或确认相关文档是否已同步。"
-            )
-            citations: list[dict[str, Any]] = []
-        else:
-            # 最近几轮对话并进提问 —— 追问「那第2条呢」需要上文才能答对
-            history = (state.get("history") or [])[-settings.llm_history_turns * 2 :]
-            messages = build_answer_messages(state["question"], state["context_text"], history)
-            answer = await self.llm.chat(messages, blocks=blocks)
-            citations = _build_citations(blocks)
-
-        timings = dict(state.get("timings", {}))
-        timings["generate"] = elapsed_ms(t0)
-        return {"answer": answer, "citations": citations, "timings": timings}
 
 
 #: 全局单例

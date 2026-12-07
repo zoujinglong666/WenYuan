@@ -219,6 +219,21 @@ class Settings(BaseSettings):
     parent_chunk_tokens: int = Field(default=2000, ge=256)
     child_chunk_overlap: int = Field(default=60, ge=0)
     enable_query_rewrite: bool = True
+
+    # ---------------- Agentic RAG ----------------
+    #: 闲聊路由：把「是否需要检索」合并进 rewrite 那一次 LLM 调用（零额外成本），
+    #: 问候/感谢/告别等闲聊跳过检索直接生成 —— 既省链路又降低首字延迟。
+    agent_routing_enabled: bool = True
+    #: 反思修正环：compose 后用结构信号判定证据是否充分，不足时换查询词
+    #: 二次检索再生成（生成前触发，流式下已吐的 delta 无法撤回，不能事后修）。
+    agent_reflection_enabled: bool = True
+    #: 检索轮数上限（含首轮）。2 = 最多一次修正环；上限 3 防止无限循环烧配额。
+    agent_max_retrieval_rounds: int = Field(default=2, ge=1, le=3)
+    #: 反思触发线：最佳精排分低于此值（或上下文块数为 0）判定证据不足。
+    #: 0.35 位于弱相关（0.18~0.47）与强相关（0.64+）之间 —— 弱相关块
+    #: 通常仍可回答，强相关无需修正，只有「看起来命中了但其实很弱」才补检索。
+    agent_reflect_score_floor: float = Field(default=0.35, ge=0.0, le=1.0)
+
     #: 精排分数下限 —— reranker 分数已统一 sigmoid 为相关概率 [0,1]。
     #: 0.15 以下视为弱相关（jina-reranker 上对应 logit ≈ -1.7）。
     #: 主要的噪音过滤靠相对比例（rerank_keep_ratio），这里是绝对底线。

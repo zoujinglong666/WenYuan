@@ -57,6 +57,15 @@ def rrf_merge(
                 # 同一列表里 chunk 重复出现时取最高分（正常不会发生，防御一下）
                 if by.get(name) is None or hit["score"] > by[name]:
                     by[name] = float(hit["score"])
+            # 继承底层通道原始分（二次融合场景：输入项是已融合的候选，自带
+            # dense/bm25 分）。跨列表取 max —— 该 chunk 与任一查询的
+            # 最佳余弦就是它的通道证据，丢了它三态闸门就瞎了。
+            inherited = hit.get("channel_scores")
+            if isinstance(inherited, dict) and inherited:
+                by = channel_scores.setdefault(chunk_id, {})
+                for ch, v in inherited.items():
+                    if by.get(ch) is None or v > by[ch]:
+                        by[ch] = float(v)
 
     merged = [
         {

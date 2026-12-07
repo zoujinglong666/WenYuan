@@ -47,6 +47,13 @@ class RetrievalTrace(BaseModel):
     context_blocks: int = 0
     #: 各阶段耗时，单位毫秒
     timings: dict[str, float] = Field(default_factory=dict)
+    #: Agentic 路由结果：direct=闲聊直答（跳过检索）、retrieval=走知识库、
+    #  rule/llm=判定来源（见 routed 前缀，如 "rule:direct"）
+    routed: str = "retrieval"
+    #: 实际执行的检索轮数（反思修正环触发时 > 1）
+    rounds: int = 1
+    #: 反思修正环快照（未触发为空）：triggered/reason/best_score/refine_queries
+    reflection: dict = Field(default_factory=dict)
 
 
 class ChatResponse(BaseModel):

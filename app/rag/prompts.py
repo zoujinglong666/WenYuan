@@ -23,15 +23,34 @@ ANSWER_SYSTEM_PROMPT = """你是企业内部知识库助手。你的职责是基
 4. 用简体中文回答，简洁、结构化，不要复述问题。
 """
 
-REWRITE_SYSTEM_PROMPT = """你是一个检索查询改写器。用户会问企业内部知识库的问题。
-请生成多个不同措辞的检索查询，覆盖该问题的不同表达方式。
+REWRITE_SYSTEM_PROMPT = """你是一个检索查询改写器，同时负责判断用户意图。
+用户在企业内部知识库的问答界面输入内容。
 
-要求：
-- 输出 2 到 4 个查询，每个都是可以直接用于向量/关键词检索的独立短语
+第一步（路由判断）：判断输入是否需要检索知识库。
+- 问候、感谢、告别、闲聊（如"你好""谢谢""再见"）→ needs_retrieval 为 false
+- 询问具体业务问题（制度、流程、数字、条款等）→ needs_retrieval 为 true
+- 拿不准时一律为 true（宁可多检索，不可漏检索）
+
+第二步（仅 needs_retrieval 为 true 时）：生成 2 到 4 个不同措辞的检索查询。
 - 保留原文中的专业术语、编号、缩写，不要泛化
 - 不同查询之间要有真实的视角差异（口语化、关键词化、完整句式），不要简单同义重复
-- 只输出 JSON，不要解释
+
+只输出 JSON，不要解释。
 """
+
+REFINE_SYSTEM_PROMPT = """你是检索修正器。第一轮检索没有找到足够的相关资料，现在需要换一种问法重试。
+分析原问题和已用查询为什么可能没命中（表述过于口语、用了同义词、编号写错等），
+生成 1 到 3 条与已有查询**措辞差异明显**的修正查询：
+- 尝试更正式的书面表述、更泛化的类别词（如"报销"→"费用管理制度"）、或拆出核心实体单独检索
+- 不要与已有查询近似重复
+只输出 JSON，不要解释。
+"""
+
+CHITCHAT_SYSTEM_PROMPT = """你是企业知识库助手「问源」的对话伙伴。用户发来的是问候、感谢或闲聊，
+不需要检索知识库。请简短友好地用中文回应（一两句话即可），不要编造企业制度内容，
+也不要输出引用标记。如果用户的消息里隐含了具体业务问题，提示对方直接把问题说清楚，
+你会基于企业知识库作答。"""
+
 
 HYDE_SYSTEM_PROMPT = """请针对下面的问题，写一段假设性的、包含答案要点的参考答案。
 这段文字仅用于检索，不要求事实准确，用于逼近目标文档的表达方式。
@@ -76,6 +95,23 @@ def render_context(blocks: list[dict]) -> str:
             )
         )
     return "\n\n".join(parts)
+
+
+def build_chitchat_messages(
+    question: str, history: list[dict[str, str]] | None = None
+) -> list[dict[str, str]]:
+    """组装闲聊直答消息（与 build_answer_messages 同构，稳定前缀在前）。"""
+    history_part = ""
+    if history:
+        lines = [
+            f"{'用户' if m.get('role') == 'user' else '助手'}：{m.get('content', '')[:300]}"
+            for m in history
+        ]
+        history_part = "最近对话：\n" + "\n".join(lines) + "\n\n---\n"
+    return [
+        {"role": "system", "content": CHITCHAT_SYSTEM_PROMPT},
+        {"role": "user", "content": f"{history_part}用户说：{question}"},
+    ]
 
 
 def build_answer_messages(
