@@ -40,6 +40,9 @@ def rrf_merge(
     scores: dict[str, float] = {}
     payloads: dict[str, dict[str, Any]] = {}
     sources: dict[str, list[str]] = {}
+    # 通道原始分：RRF 只看排名，但下游的双信号相关闸门需要 dense 通道的
+    # 余弦绝对值（详见 settings.context_vector_floor）—— 融合时不能丢。
+    channel_scores: dict[str, dict[str, float]] = {}
 
     for name, hits in zip(names, ranked_lists, strict=False):
         for rank, hit in enumerate(hits, start=1):
@@ -49,12 +52,18 @@ def rrf_merge(
             hits_by = sources.setdefault(chunk_id, [])
             if name not in hits_by:
                 hits_by.append(name)
+            if "score" in hit:
+                by = channel_scores.setdefault(chunk_id, {})
+                # 同一列表里 chunk 重复出现时取最高分（正常不会发生，防御一下）
+                if by.get(name) is None or hit["score"] > by[name]:
+                    by[name] = float(hit["score"])
 
     merged = [
         {
             "chunk_id": chunk_id,
             "rrf_score": round(score, 6),
             "sources": sources.get(chunk_id, []),
+            "channel_scores": channel_scores.get(chunk_id, {}),
             "payload": payloads.get(chunk_id, {}),
         }
         for chunk_id, score in scores.items()

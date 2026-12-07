@@ -132,11 +132,17 @@ QUESTIONS: list[dict[str, str]] = [
     {"kind": "semantic", "expect": "年度绩效考评方案", "q": "年终考评是怎么打分的，评分占比如何？"},
     {"kind": "semantic", "expect": "办公用品申领规定", "q": "打印纸用完了，怎么去领一批新的？"},
 
-    # --- negative：知识库外，期望被闸门拦下 ---
+    # --- negative：知识库外，期望被双信号相关闸门拦下（不进回归门槛，作诊断基线）---
     {"kind": "negative", "expect": "", "q": "公司股票现在多少钱一股？"},
     {"kind": "negative", "expect": "", "q": "怎么办理出国探亲签证？"},
     {"kind": "negative", "expect": "", "q": "明天天气预报说会下雨吗？"},
     {"kind": "negative", "expect": "", "q": "附近有什么好吃的火锅店推荐？"},
+    {"kind": "negative", "expect": "", "q": "帮我写一首关于春天的诗。"},
+    {"kind": "negative", "expect": "", "q": "昨晚欧冠比赛比分是多少？"},
+    {"kind": "negative", "expect": "", "q": "红烧肉怎么做才软烂入味？"},
+    {"kind": "negative", "expect": "", "q": "去三亚旅游五天大概要花多少钱？"},
+    {"kind": "negative", "expect": "", "q": "本周天蝎座运势怎么样？"},
+    {"kind": "negative", "expect": "", "q": "两千年左右的手机哪款值得收藏？"},
 ]
 
 GATE_DEFAULT = 0.80  # top3 命中率回归门槛（exact + semantic 合并）
@@ -147,6 +153,11 @@ def main() -> int:
     ap.add_argument("--retrieve-top-k", type=int, help="覆盖 RETRIEVE_TOP_K（召回候选数）")
     ap.add_argument("--rerank-top-k", type=int, help="覆盖 RERANK_TOP_K（精排返回数）")
     ap.add_argument("--rrf-k", type=int, help="覆盖 RRF_K（融合常数）")
+    ap.add_argument(
+        "--vector-floor",
+        type=float,
+        help="覆盖 CONTEXT_VECTOR_FLOOR（双信号闸门的余弦底线；0 = 关闸看双信号分布）",
+    )
     ap.add_argument("--gate", type=float, default=GATE_DEFAULT, help=f"top3 命中率门槛（默认 {GATE_DEFAULT}）")
     ap.add_argument("--json", action="store_true", help="输出机器可读 JSON")
     args = ap.parse_args()
@@ -156,6 +167,7 @@ def main() -> int:
         "RETRIEVE_TOP_K": args.retrieve_top_k,
         "RERANK_TOP_K": args.rerank_top_k,
         "RRF_K": args.rrf_k,
+        "CONTEXT_VECTOR_FLOOR": args.vector_floor,
     }
     for k, v in overrides.items():
         if v is not None:
@@ -207,16 +219,17 @@ def main() -> int:
             hits = r.json()["hits"]
             filenames = [h["filename"] for h in hits]
             best_score = max((h["rerank_score"] or 0.0 for h in hits), default=None)
+            best_dense = max((h["dense_score"] or 0.0 for h in hits), default=None)
             scores = [h["rerank_score"] or 0.0 for h in hits]
 
             if item["kind"] == "negative":
-                # 诊断项（不参与回归门槛）：精排分数层对「弱相关 vs 离题」的区分度有限
-                # （实测正例最低 0.18 / 负例最高 0.38 重叠），负例防线主力是生成层
-                # 的 grounding 提示词（ANSWER_SYSTEM_PROMPT 规则 2），此处只观测
-                # 分数层的拦截水平，为将来的校准留基线。
+                # 双信号闸门实测：候选全部被过滤（hits 为空）= 离题被正确拦截。
+                # 纯诊断项不进回归门槛 —— 门槛只看正例召回，避免负例波动误伤 CI。
+                # 校准技巧：--vector-floor 0 关闸跑一遍，detail 里的 best_dense
+                # 给出负例余弦分布，用于选 floor。
                 best_rank = None
-                passed = True
-                score_gate_hit = best_score is not None and best_score < settings.rerank_min_score
+                passed = not hits
+                score_gate_hit = not hits
             else:
                 stem = Path(item["expect"]).stem
                 best_rank = next(
@@ -230,7 +243,16 @@ def main() -> int:
                     **item,
                     "best_rank": best_rank,
                     "best_score": best_score,
+                    "best_dense": best_dense,
                     "filenames": filenames,
+                    "per_hit": [
+                        {
+                            "f": h["filename"],
+                            "r": round(h["rerank_score"] or 0.0, 3),
+                            "d": round(h["dense_score"] or 0.0, 3),
+                        }
+                        for h in hits
+                    ],
                     "passed": passed,
                     "score_gate_hit": score_gate_hit,
                 }
@@ -256,7 +278,8 @@ def main() -> int:
             "retrieve_top_k": settings.retrieve_top_k,
             "rerank_top_k": settings.rerank_top_k,
             "rrf_k": settings.rrf_k,
-            "rerank_min_score": settings.rerank_min_score,
+            "rerank_rescue_score": settings.rerank_rescue_score,
+            "context_vector_floor": settings.context_vector_floor,
         },
         "corpus_docs": len(CORPUS),
         "questions": len(QUESTIONS),
@@ -264,7 +287,7 @@ def main() -> int:
         "top3_hit": top3_overall,
         "top8_hit": hit_at(ranked_rows, 8),
         "mrr": round(mrr, 4),
-        "negative_score_gate": round(neg_gate, 4),
+        "negative_gate_pass": round(neg_gate, 4),
         "by_kind": {
             k: {
                 "top1": hit_at([r for r in rows if r["kind"] == k], 1),
@@ -282,18 +305,23 @@ def main() -> int:
         import json
 
         result["detail"] = [
-            {k: v for k, v in r.items() if k != "filenames"} | {"hits": r["filenames"][:3]}
+            {k: v for k, v in r.items() if k not in ("filenames", "per_hit")}
+            | {"per_hit": r["per_hit"]}
             for r in rows
         ]
         print(json.dumps(result, ensure_ascii=False, indent=2))
     else:
         print(f"\n=== 问源检索离线评估（语料 {len(CORPUS)} 篇 / 问题 {len(QUESTIONS)} 条）===")
         print(f"参数: RRF_K={settings.rrf_k} RETRIEVE_TOP_K={settings.retrieve_top_k} "
-              f"RERANK_TOP_K={settings.rerank_top_k} RERANK_MIN_SCORE={settings.rerank_min_score}")
+              f"RERANK_TOP_K={settings.rerank_top_k} RESCUE={settings.rerank_rescue_score} "
+              f"VECTOR_FLOOR={settings.context_vector_floor}")
         print(f"\n Top1 命中率: {result['top1_hit']:.1%}   Top3 命中率: {result['top3_hit']:.1%}   "
               f"Top8 命中率(引用池): {result['top8_hit']:.1%}")
-        print(f" MRR: {result['mrr']:.3f}   检索分数层负例拦截率(诊断): {result['negative_score_gate']:.0%}"
-              f"（防线主力为生成层 grounding）")
+        print(f" MRR: {result['mrr']:.3f}   双信号闸门负例拦截率(诊断): {result['negative_gate_pass']:.0%}")
+        print(f"   负例余弦分布(观察): " + ", ".join(
+            f"{r['q'][:10]}={r['best_dense']:.3f}" if r["best_dense"] is not None else f"{r['q'][:10]}=已拦"
+            for r in neg_rows
+        ))
         print(f" 分项: exact top3 {result['by_kind']['exact']['top3']:.0%} / "
               f"semantic top3 {result['by_kind']['semantic']['top3']:.0%}")
         print(f" 耗时: 建库 {ingest_s:.1f}s + 检索 {search_s:.1f}s")

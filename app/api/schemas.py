@@ -123,6 +123,8 @@ class SearchHit(BaseModel):
     heading_text: str = ""
     rrf_score: float = 0.0
     rerank_score: float | None = None
+    # dense 通道原始余弦 —— 检索调试页/评估集用它观察双信号分布
+    dense_score: float | None = None
     sources: list[str] = Field(default_factory=list)
     snippet: str = ""
 
@@ -131,6 +133,8 @@ class SearchResponse(BaseModel):
     hits: list[SearchHit] = Field(default_factory=list)
     queries: list[str] = Field(default_factory=list)
     retrieval: RetrievalTrace = Field(default_factory=RetrievalTrace)
+    # 被三态离题闸门过滤的候选数（精排 < rescue 线 且 余弦 < floor）
+    gated_low: int = 0
 
 
 class ChunkSource(BaseModel):

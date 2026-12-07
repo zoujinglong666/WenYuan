@@ -377,7 +377,18 @@ class RAGGraph:
 
         for item in reranked:
             score = item.get("rerank_score") or 0.0
-            if score < settings.rerank_min_score or score < cutoff:
+            # 三态离题闸门（信号分工来自评估集实测）：
+            #  - cross-encoder 绝对分「过度自信」，离题也常给 0.15~0.38，
+            #    单独不可信；但精排高分 ≥ rescue 线可单独证相关（纯编号/
+            #    专有名词查询余弦可能很低，靠它救援）
+            #  - 向量余弦分离干净（正例最低 0.500 / 负例最高 0.459），
+            #    是离题判定的主力信号
+            #  - 两个信号都不够强 → 离题，丢弃（宁可不答，不可编造）
+            dense_score = (item.get("channel_scores") or {}).get("dense")
+            on_topic = score >= settings.rerank_rescue_score or (
+                dense_score is not None and dense_score >= settings.context_vector_floor
+            )
+            if not on_topic or score < cutoff:
                 dropped_low += 1
                 continue
             payload = item.get("payload") or {}

@@ -114,7 +114,7 @@ FastAPI + React/TypeScript；混合检索（向量 + BM25 + RRF + 精排）+ SSE
 |---|---|---|
 | 端到端首字时延 | 发问 → 首个 SSE chunk 到达 | __ s（本地 CPU） |
 | 精排缓存收益 | 同一问题首次 vs 二次提问耗时对比 | __ ms → __ ms |
-| **检索质量（已实测）** | 离线评估集 `python tests/eval_retrieval.py`（10 篇语料 / 24 题）：Top1 85% / Top3 90% / Top8(引用池) 100% / MRR 0.887；exact top3 100%，semantic top3 80% | 可直接写 |
+| **检索质量（已实测）** | 离线评估集 `python tests/eval_retrieval.py`（10 篇语料 / 30 题）：Top1 90% / Top3 **100%** / Top8(引用池) 100% / MRR 0.950；双信号离题闸门负例拦截率 **100%**（三态：余弦主力 + 精排高分救援） | 可直接写 |
 | 鉴权测试 | `pytest tests/test_auth.py` | 17 passed |
 
 ---

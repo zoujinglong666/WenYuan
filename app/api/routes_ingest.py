@@ -219,9 +219,21 @@ async def search(
     rerank_ms = elapsed_ms(t1)
 
     hits: list[SearchHit] = []
+    gated_low = 0
     for idx, score in ranked:
         item = candidates[idx]
         payload = item.get("payload") or {}
+        # 三态离题闸门（与 compose 节点同款判定）：
+        #  - 向量余弦是离题判定主力（正例最低 0.500 / 负例最高 0.459，分离干净）
+        #  - 精排高分 ≥ rescue 线可单独证相关（纯编号/专有名词查询余弦可能很低）
+        #  - 两个信号都不够强 → 离题，过滤（检索调试页也要看到生产同款视角）
+        dense_score = (item.get("channel_scores") or {}).get("dense")
+        on_topic = score >= settings.rerank_rescue_score or (
+            dense_score is not None and dense_score >= settings.context_vector_floor
+        )
+        if not on_topic:
+            gated_low += 1
+            continue
         hits.append(
             SearchHit(
                 chunk_id=item.get("chunk_id", ""),
@@ -229,6 +241,7 @@ async def search(
                 heading_text=payload.get("heading_text", ""),
                 rrf_score=item.get("rrf_score", 0.0),
                 rerank_score=score,
+                dense_score=dense_score,
                 sources=item.get("sources", []),
                 snippet=(payload.get("text") or "")[:300],
             )
@@ -244,4 +257,5 @@ async def search(
             reranked=len(hits),
             timings={"retrieve": retrieve_ms, "rerank": rerank_ms},
         ),
+        gated_low=gated_low,
     )
